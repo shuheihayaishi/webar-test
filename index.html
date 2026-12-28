@@ -33,13 +33,13 @@
       justify-content: center;
       overflow: hidden;
       background: #000;
-      touch-action: none; /* 上下・左右スワイプとピンチズームをJSで判定 */
+      touch-action: none;
     }
     #frame-box {
       position: relative;
       max-width: 100%;
       max-height: 100%;
-      aspect-ratio: 9 / 16; /* 画像読み込み時に自動で上書き */
+      aspect-ratio: 9 / 16;
       overflow: hidden;
       background: #000;
       transition: opacity 0.15s ease;
@@ -58,7 +58,25 @@
       object-fit: contain;
       pointer-events: none;
     }
-    /* 現在のサイズ表示バッジ */
+    /* タップフォーカス枠（対応機種のみ表示） */
+    #focus-ring {
+      position: absolute;
+      width: 64px;
+      height: 64px;
+      margin-left: -32px;
+      margin-top: -32px;
+      border: 2px solid #ffd54f;
+      border-radius: 50%;
+      pointer-events: none;
+      opacity: 0;
+      transform: scale(1.2);
+      transition: opacity 0.15s ease, transform 0.2s ease;
+      z-index: 3;
+    }
+    #focus-ring.active {
+      opacity: 1;
+      transform: scale(1);
+    }
     #ratio-badge {
       position: absolute;
       top: 12px;
@@ -71,7 +89,6 @@
       pointer-events: none;
       z-index: 2;
     }
-    /* ズーム倍率表示バッジ */
     #zoom-badge {
       position: absolute;
       top: 12px;
@@ -174,6 +191,7 @@
     <div id="frame-box">
       <video id="video" autoplay playsinline muted></video>
       <img id="frame-img" alt="フレーム画像">
+      <div id="focus-ring"></div>
     </div>
     <div id="ratio-badge">通常サイズ</div>
     <div id="zoom-badge">1.0×</div>
@@ -218,6 +236,7 @@
     const frameBox = document.getElementById('frame-box');
     const video = document.getElementById('video');
     const frameImg = document.getElementById('frame-img');
+    const focusRing = document.getElementById('focus-ring');
     const ratioBadge = document.getElementById('ratio-badge');
     const zoomBadge = document.getElementById('zoom-badge');
     const dotsEl = document.getElementById('dots');
@@ -233,10 +252,20 @@
 
     let currentFacing = 'environment';
     let currentFrame = 0;
-    let currentMode = 0; // 0 = story, 1 = feed
+    let currentMode = 0;
     let stream = null;
+    let videoTrack = null;
     let lastBlob = null;
+
+    // ズーム・フォーカス能力の状態
     let zoom = 1;
+    let hwZoomSupported = false;
+    let hwZoomMin = 1;
+    let hwZoomMax = 4;
+    let hwZoomBusy = false;
+    let pendingHwZoom = null;
+    let hwFocusSupported = false;
+    let focusTimer = null;
 
     FRAMES.forEach((_, idx) => {
       const dot = document.createElement('div');
@@ -248,11 +277,72 @@
       dotsEl.appendChild(dot);
     });
 
-    function applyVideoTransform() {
+    function updateBadgeAndTransform() {
       const mirror = currentFacing === 'user' ? 'scaleX(-1) ' : '';
-      video.style.transform = `${mirror}scale(${zoom})`;
+      const cssScale = hwZoomSupported ? 1 : zoom;
+      video.style.transform = `${mirror}scale(${cssScale})`;
       zoomBadge.textContent = `${zoom.toFixed(1)}×`;
       zoomBadge.classList.toggle('show', zoom > 1.01);
+    }
+
+    async function flushHwZoom() {
+      if (!hwZoomSupported || !videoTrack || hwZoomBusy || pendingHwZoom === null) return;
+      const target = pendingHwZoom;
+      pendingHwZoom = null;
+      hwZoomBusy = true;
+      try {
+        await videoTrack.applyConstraints({ advanced: [{ zoom: target }] });
+      } catch (e) {
+        // 端末側で拒否された場合はデジタルズームにフォールバック
+        hwZoomSupported = false;
+        updateBadgeAndTransform();
+      } finally {
+        hwZoomBusy = false;
+        if (pendingHwZoom !== null) flushHwZoom();
+      }
+    }
+
+    function setZoom(next) {
+      const maxZ = hwZoomSupported ? Math.min(hwZoomMax, MAX_ZOOM) : MAX_ZOOM;
+      const minZ = hwZoomSupported ? Math.max(hwZoomMin, MIN_ZOOM) : MIN_ZOOM;
+      zoom = Math.min(maxZ, Math.max(minZ, next));
+      updateBadgeAndTransform();
+      if (hwZoomSupported) {
+        pendingHwZoom = zoom;
+        flushHwZoom();
+      }
+    }
+
+    async function applyTapFocus(clientX, clientY) {
+      if (!hwFocusSupported || !videoTrack) return;
+      const rect = frameBox.getBoundingClientRect();
+      if (rect.width === 0 || rect.height === 0) return;
+
+      const relX = clientX - rect.left;
+      const relY = clientY - rect.top;
+      if (relX < 0 || relX > rect.width || relY < 0 || relY > rect.height) return;
+
+      // フォーカス枠アニメーション
+      focusRing.style.left = `${relX}px`;
+      focusRing.style.top = `${relY}px`;
+      focusRing.classList.add('active');
+      clearTimeout(focusTimer);
+      focusTimer = setTimeout(() => focusRing.classList.remove('active'), 800);
+
+      let nx = Math.min(1, Math.max(0, relX / rect.width));
+      const ny = Math.min(1, Math.max(0, relY / rect.height));
+      if (currentFacing === 'user') nx = 1 - nx;
+
+      try {
+        await videoTrack.applyConstraints({
+          advanced: [{
+            focusMode: 'single-shot',
+            pointsOfInterest: [{ x: nx, y: ny }]
+          }]
+        });
+      } catch (e) {
+        // 非対応時のエラーは無視
+      }
     }
 
     function fitBoxToFrame() {
@@ -298,12 +388,11 @@
       updateView();
     }
 
-    // 2点間の距離を計算（ピンチズーム用）
     function getTouchDistance(t1, t2) {
       return Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
     }
 
-    // 上下・左右フリック ＆ ピンチズームの判定
+    // 上下・左右フリック、ピンチズーム、タップフォーカスの判定
     let touchStartX = 0;
     let touchStartY = 0;
     let isPinching = false;
@@ -326,9 +415,7 @@
         isPinching = true;
         if (pinchStartDist > 0) {
           const dist = getTouchDistance(e.touches[0], e.touches[1]);
-          const nextZoom = pinchStartZoom * (dist / pinchStartDist);
-          zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, nextZoom));
-          applyVideoTransform();
+          setZoom(pinchStartZoom * (dist / pinchStartDist));
         }
         e.preventDefault();
       }
@@ -336,7 +423,6 @@
 
     stage.addEventListener('touchend', (e) => {
       if (isPinching) {
-        // 2本指とも離れるまでフリック判定を無効化
         if (e.touches.length === 0) {
           isPinching = false;
           pinchStartDist = 0;
@@ -345,18 +431,24 @@
       }
 
       if (e.changedTouches.length !== 1) return;
-      const dx = e.changedTouches[0].clientX - touchStartX;
-      const dy = e.changedTouches[0].clientY - touchStartY;
+      const endX = e.changedTouches[0].clientX;
+      const endY = e.changedTouches[0].clientY;
+      const dx = endX - touchStartX;
+      const dy = endY - touchStartY;
       const absX = Math.abs(dx);
       const absY = Math.abs(dy);
+
+      // 移動が小さい場合はタップとしてフォーカスを試みる
+      if (Math.max(absX, absY) < 12) {
+        applyTapFocus(endX, endY);
+        return;
+      }
 
       if (Math.max(absX, absY) < 40) return;
 
       if (absX > absY) {
-        // 左右フリック → フレーム種類を切替
         nextFrame(dx < 0 ? 1 : -1);
       } else {
-        // 上下フリック → サイズ（通常 / インスタ）を切替
         toggleMode();
       }
     }, { passive: true });
@@ -369,14 +461,36 @@
       if (stream) {
         stream.getTracks().forEach(t => t.stop());
       }
+      hwZoomSupported = false;
+      hwFocusSupported = false;
+      videoTrack = null;
+      zoom = 1;
+      pendingHwZoom = null;
+
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: currentFacing },
+          video: {
+            facingMode: currentFacing,
+            width: { ideal: 1920 },
+            height: { ideal: 1080 }
+          },
           audio: false
         });
         video.srcObject = stream;
-        zoom = 1;
-        applyVideoTransform();
+        videoTrack = stream.getVideoTracks()[0] || null;
+
+        if (videoTrack && typeof videoTrack.getCapabilities === 'function') {
+          const cap = videoTrack.getCapabilities();
+          if (cap.zoom && typeof cap.zoom.max === 'number' && cap.zoom.max > 1) {
+            hwZoomSupported = true;
+            hwZoomMin = cap.zoom.min || 1;
+            hwZoomMax = cap.zoom.max;
+          }
+          if (Array.isArray(cap.focusMode) && cap.focusMode.includes('single-shot')) {
+            hwFocusSupported = true;
+          }
+        }
+        updateBadgeAndTransform();
       } catch (err) {
         alert('カメラの起動に失敗しました。HTTPS環境でアクセスし、カメラ許可を確認してください。\n' + err.message);
       }
@@ -394,7 +508,6 @@
         sh = sw0 / viewRatio;
       }
 
-      // ズーム倍率に合わせて中央を切り抜く
       sw /= zoomFactor;
       sh /= zoomFactor;
       const sx = (sw0 - sw) / 2;
@@ -425,7 +538,8 @@
         ctx.translate(w, 0);
         ctx.scale(-1, 1);
       }
-      drawCover(ctx, video, video.videoWidth, video.videoHeight, w, h, zoom);
+      // ハードウェアズーム時は映像自体が既に拡大されているため1を渡す
+      drawCover(ctx, video, video.videoWidth, video.videoHeight, w, h, hwZoomSupported ? 1 : zoom);
       ctx.restore();
 
       if (frameImg.complete && frameImg.naturalWidth > 0) {
