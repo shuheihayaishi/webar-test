@@ -20,6 +20,7 @@
       flex: 1;
       overflow: hidden;
       background: #000;
+      touch-action: pan-y; /* 横スワイプを検出しやすくする */
     }
     video {
       width: 100%;
@@ -30,14 +31,38 @@
     video.mirror {
       transform: scaleX(-1);
     }
-    /* 透過PNGフレームの重ね合わせ */
+    /* 透過PNGフレームの重ね合わせ（見切れ防止でcontain） */
     #frame-img {
       position: absolute;
       inset: 0;
       width: 100%;
       height: 100%;
-      object-fit: cover;
+      object-fit: contain;
       pointer-events: none;
+      transition: opacity 0.15s ease;
+    }
+    /* 現在のフレーム位置を示すドット */
+    #dots {
+      position: absolute;
+      bottom: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      display: flex;
+      gap: 8px;
+      padding: 6px 10px;
+      background: rgba(0, 0, 0, 0.35);
+      border-radius: 999px;
+    }
+    .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: rgba(255, 255, 255, 0.45);
+      cursor: pointer;
+    }
+    .dot.active {
+      background: #fff;
+      transform: scale(1.2);
     }
     #controls {
       height: 110px;
@@ -96,13 +121,14 @@
 <body>
   <div id="stage">
     <video id="video" autoplay playsinline muted></video>
-    <img id="frame-img" src="./frame.png" alt="フレーム画像">
+    <img id="frame-img" alt="フレーム画像">
+    <div id="dots"></div>
   </div>
 
   <div id="controls">
     <button class="side-btn" id="switch-btn">カメラ切替</button>
     <button id="shutter" aria-label="撮影"></button>
-    <div style="width: 92px;"></div>
+    <button class="side-btn" id="next-btn">次へ</button>
   </div>
 
   <div id="modal">
@@ -117,19 +143,67 @@
   <canvas id="canvas" style="display:none;"></canvas>
 
   <script>
+    // ★ここに切り替えたいフレーム画像のファイル名を追加・編集する
+    const FRAMES = [
+      './frame.png',
+      './frame2.png',
+      './frame3.png'
+    ];
+
+    const stage = document.getElementById('stage');
     const video = document.getElementById('video');
     const frameImg = document.getElementById('frame-img');
+    const dotsEl = document.getElementById('dots');
     const canvas = document.getElementById('canvas');
     const shutter = document.getElementById('shutter');
     const switchBtn = document.getElementById('switch-btn');
+    const nextBtn = document.getElementById('next-btn');
     const modal = document.getElementById('modal');
     const resultImg = document.getElementById('result-img');
     const closeBtn = document.getElementById('close-btn');
     const downloadBtn = document.getElementById('download-btn');
 
-    let currentFacing = 'environment'; // 'environment'=外カメラ, 'user'=内カメラ
+    let currentFacing = 'environment';
+    let currentFrame = 0;
     let stream = null;
     let lastBlob = null;
+
+    // ドット生成＆フレーム更新
+    FRAMES.forEach((_, idx) => {
+      const dot = document.createElement('div');
+      dot.className = 'dot';
+      dot.addEventListener('click', () => setFrame(idx));
+      dotsEl.appendChild(dot);
+    });
+
+    function setFrame(index) {
+      currentFrame = (index + FRAMES.length) % FRAMES.length;
+      frameImg.style.opacity = '0';
+      frameImg.src = FRAMES[currentFrame];
+      frameImg.onload = () => { frameImg.style.opacity = '1'; };
+      [...dotsEl.children].forEach((d, i) => {
+        d.classList.toggle('active', i === currentFrame);
+      });
+    }
+
+    // フリック（スワイプ）検出
+    let touchStartX = 0;
+    let touchStartY = 0;
+    stage.addEventListener('touchstart', (e) => {
+      touchStartX = e.changedTouches[0].clientX;
+      touchStartY = e.changedTouches[0].clientY;
+    }, { passive: true });
+
+    stage.addEventListener('touchend', (e) => {
+      const dx = e.changedTouches[0].clientX - touchStartX;
+      const dy = e.changedTouches[0].clientY - touchStartY;
+      // 縦スクロール誤反応を避けつつ、40px以上の横フリックで切替
+      if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy)) {
+        setFrame(dx < 0 ? currentFrame + 1 : currentFrame - 1);
+      }
+    }, { passive: true });
+
+    nextBtn.addEventListener('click', () => setFrame(currentFrame + 1));
 
     async function startCamera() {
       if (stream) {
@@ -147,7 +221,7 @@
       }
     }
 
-    // object-fit: cover 相当でcanvasに描画する共通関数
+    // object-fit: cover 相当（カメラ映像用）
     function drawCover(ctx, source, sw0, sh0, w, h) {
       const srcRatio = sw0 / sh0;
       const viewRatio = w / h;
@@ -162,6 +236,21 @@
       ctx.drawImage(source, sx, sy, sw, sh, 0, 0, w, h);
     }
 
+    // object-fit: contain 相当（フレーム画像用）
+    function drawContain(ctx, source, sw0, sh0, w, h) {
+      const srcRatio = sw0 / sh0;
+      const viewRatio = w / h;
+      let dw = w, dh = h, dx = 0, dy = 0;
+      if (srcRatio > viewRatio) {
+        dh = w / srcRatio;
+        dy = (h - dh) / 2;
+      } else {
+        dw = h * srcRatio;
+        dx = (w - dw) / 2;
+      }
+      ctx.drawImage(source, 0, 0, sw0, sh0, dx, dy, dw, dh);
+    }
+
     switchBtn.addEventListener('click', () => {
       currentFacing = currentFacing === 'environment' ? 'user' : 'environment';
       startCamera();
@@ -170,7 +259,6 @@
     shutter.addEventListener('click', () => {
       if (!video.videoWidth || !video.videoHeight) return;
 
-      const stage = document.getElementById('stage');
       const w = stage.clientWidth;
       const h = stage.clientHeight;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -189,9 +277,9 @@
       drawCover(ctx, video, video.videoWidth, video.videoHeight, w, h);
       ctx.restore();
 
-      // 2. 透過PNGフレームの合成（文字やロゴが反転しないよう別途描画）
+      // 2. 透過PNGフレームの合成（containで全体が切れないよう描画）
       if (frameImg.complete && frameImg.naturalWidth > 0) {
-        drawCover(ctx, frameImg, frameImg.naturalWidth, frameImg.naturalHeight, w, h);
+        drawContain(ctx, frameImg, frameImg.naturalWidth, frameImg.naturalHeight, w, h);
       }
 
       canvas.toBlob((blob) => {
@@ -222,6 +310,7 @@
       modal.classList.remove('show');
     });
 
+    setFrame(0);
     startCamera();
   </script>
 </body>
