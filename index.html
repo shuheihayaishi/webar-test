@@ -33,7 +33,7 @@
       justify-content: center;
       overflow: hidden;
       background: #000;
-      touch-action: none; /* 上下・左右スワイプの両方をJSで判定する */
+      touch-action: none; /* 上下・左右スワイプとピンチズームをJSで判定 */
     }
     #frame-box {
       position: relative;
@@ -49,9 +49,6 @@
       height: 100%;
       object-fit: cover;
       transform-origin: center;
-    }
-    video.mirror {
-      transform: scaleX(-1);
     }
     #frame-img {
       position: absolute;
@@ -73,6 +70,23 @@
       font-size: 12px;
       pointer-events: none;
       z-index: 2;
+    }
+    /* ズーム倍率表示バッジ */
+    #zoom-badge {
+      position: absolute;
+      top: 12px;
+      right: 12px;
+      padding: 4px 10px;
+      background: rgba(0, 0, 0, 0.55);
+      border-radius: 999px;
+      font-size: 12px;
+      pointer-events: none;
+      z-index: 2;
+      opacity: 0;
+      transition: opacity 0.15s ease;
+    }
+    #zoom-badge.show {
+      opacity: 1;
     }
     #dots {
       position: absolute;
@@ -162,6 +176,7 @@
       <img id="frame-img" alt="フレーム画像">
     </div>
     <div id="ratio-badge">通常サイズ</div>
+    <div id="zoom-badge">1.0×</div>
     <div id="dots"></div>
   </div>
 
@@ -196,11 +211,15 @@
       { key: 'feed',  label: 'インスタ用' }
     ];
 
+    const MIN_ZOOM = 1;
+    const MAX_ZOOM = 4;
+
     const stage = document.getElementById('stage');
     const frameBox = document.getElementById('frame-box');
     const video = document.getElementById('video');
     const frameImg = document.getElementById('frame-img');
     const ratioBadge = document.getElementById('ratio-badge');
+    const zoomBadge = document.getElementById('zoom-badge');
     const dotsEl = document.getElementById('dots');
     const canvas = document.getElementById('canvas');
     const shutter = document.getElementById('shutter');
@@ -217,6 +236,7 @@
     let currentMode = 0; // 0 = story, 1 = feed
     let stream = null;
     let lastBlob = null;
+    let zoom = 1;
 
     FRAMES.forEach((_, idx) => {
       const dot = document.createElement('div');
@@ -227,6 +247,13 @@
       });
       dotsEl.appendChild(dot);
     });
+
+    function applyVideoTransform() {
+      const mirror = currentFacing === 'user' ? 'scaleX(-1) ' : '';
+      video.style.transform = `${mirror}scale(${zoom})`;
+      zoomBadge.textContent = `${zoom.toFixed(1)}×`;
+      zoomBadge.classList.toggle('show', zoom > 1.01);
+    }
 
     function fitBoxToFrame() {
       if (!frameImg.naturalWidth || !frameImg.naturalHeight) return;
@@ -271,15 +298,53 @@
       updateView();
     }
 
-    // 上下・左右フリックの判定
+    // 2点間の距離を計算（ピンチズーム用）
+    function getTouchDistance(t1, t2) {
+      return Math.hypot(t2.clientX - t1.clientX, t2.clientY - t1.clientY);
+    }
+
+    // 上下・左右フリック ＆ ピンチズームの判定
     let touchStartX = 0;
     let touchStartY = 0;
+    let isPinching = false;
+    let pinchStartDist = 0;
+    let pinchStartZoom = 1;
+
     stage.addEventListener('touchstart', (e) => {
-      touchStartX = e.changedTouches[0].clientX;
-      touchStartY = e.changedTouches[0].clientY;
+      if (e.touches.length === 2) {
+        isPinching = true;
+        pinchStartDist = getTouchDistance(e.touches[0], e.touches[1]);
+        pinchStartZoom = zoom;
+      } else if (e.touches.length === 1 && !isPinching) {
+        touchStartX = e.changedTouches[0].clientX;
+        touchStartY = e.changedTouches[0].clientY;
+      }
     }, { passive: true });
 
+    stage.addEventListener('touchmove', (e) => {
+      if (e.touches.length === 2) {
+        isPinching = true;
+        if (pinchStartDist > 0) {
+          const dist = getTouchDistance(e.touches[0], e.touches[1]);
+          const nextZoom = pinchStartZoom * (dist / pinchStartDist);
+          zoom = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, nextZoom));
+          applyVideoTransform();
+        }
+        e.preventDefault();
+      }
+    }, { passive: false });
+
     stage.addEventListener('touchend', (e) => {
+      if (isPinching) {
+        // 2本指とも離れるまでフリック判定を無効化
+        if (e.touches.length === 0) {
+          isPinching = false;
+          pinchStartDist = 0;
+        }
+        return;
+      }
+
+      if (e.changedTouches.length !== 1) return;
       const dx = e.changedTouches[0].clientX - touchStartX;
       const dy = e.changedTouches[0].clientY - touchStartY;
       const absX = Math.abs(dx);
@@ -310,23 +375,31 @@
           audio: false
         });
         video.srcObject = stream;
-        video.classList.toggle('mirror', currentFacing === 'user');
+        zoom = 1;
+        applyVideoTransform();
       } catch (err) {
         alert('カメラの起動に失敗しました。HTTPS環境でアクセスし、カメラ許可を確認してください。\n' + err.message);
       }
     }
 
-    function drawCover(ctx, source, sw0, sh0, w, h) {
+    function drawCover(ctx, source, sw0, sh0, w, h, zoomFactor = 1) {
       const srcRatio = sw0 / sh0;
       const viewRatio = w / h;
-      let sx = 0, sy = 0, sw = sw0, sh = sh0;
+      let sw = sw0;
+      let sh = sh0;
+
       if (srcRatio > viewRatio) {
         sw = sh0 * viewRatio;
-        sx = (sw0 - sw) / 2;
       } else {
         sh = sw0 / viewRatio;
-        sy = (sh0 - sh) / 2;
       }
+
+      // ズーム倍率に合わせて中央を切り抜く
+      sw /= zoomFactor;
+      sh /= zoomFactor;
+      const sx = (sw0 - sw) / 2;
+      const sy = (sh0 - sh) / 2;
+
       ctx.drawImage(source, sx, sy, sw, sh, 0, 0, w, h);
     }
 
@@ -352,7 +425,7 @@
         ctx.translate(w, 0);
         ctx.scale(-1, 1);
       }
-      drawCover(ctx, video, video.videoWidth, video.videoHeight, w, h);
+      drawCover(ctx, video, video.videoWidth, video.videoHeight, w, h, zoom);
       ctx.restore();
 
       if (frameImg.complete && frameImg.naturalWidth > 0) {
