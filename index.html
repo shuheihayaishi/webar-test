@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
-  <title>WebAR フォトフレーム テスト</title>
+  <title>WebAR フォトフレーム</title>
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -30,26 +30,14 @@
     video.mirror {
       transform: scaleX(-1);
     }
-    /* サンプルの重ね合わせフレーム（透過PNGに差し替え可） */
-    #frame-overlay {
+    /* 透過PNGフレームの重ね合わせ */
+    #frame-img {
       position: absolute;
       inset: 0;
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
       pointer-events: none;
-      display: flex;
-      flex-direction: column;
-      justify-content: space-between;
-      padding: 20px;
-      border: 12px solid rgba(255, 255, 255, 0.85);
-    }
-    .frame-badge {
-      align-self: center;
-      background: rgba(255, 255, 255, 0.9);
-      color: #333;
-      padding: 6px 18px;
-      border-radius: 999px;
-      font-size: 14px;
-      font-weight: bold;
-      letter-spacing: 0.08em;
     }
     #controls {
       height: 110px;
@@ -108,10 +96,7 @@
 <body>
   <div id="stage">
     <video id="video" autoplay playsinline muted></video>
-    <div id="frame-overlay">
-      <div class="frame-badge">AR PHOTO TEST</div>
-      <div class="frame-badge">2026</div>
-    </div>
+    <img id="frame-img" src="./frame.png" alt="フレーム画像">
   </div>
 
   <div id="controls">
@@ -133,6 +118,7 @@
 
   <script>
     const video = document.getElementById('video');
+    const frameImg = document.getElementById('frame-img');
     const canvas = document.getElementById('canvas');
     const shutter = document.getElementById('shutter');
     const switchBtn = document.getElementById('switch-btn');
@@ -161,6 +147,21 @@
       }
     }
 
+    // object-fit: cover 相当でcanvasに描画する共通関数
+    function drawCover(ctx, source, sw0, sh0, w, h) {
+      const srcRatio = sw0 / sh0;
+      const viewRatio = w / h;
+      let sx = 0, sy = 0, sw = sw0, sh = sh0;
+      if (srcRatio > viewRatio) {
+        sw = sh0 * viewRatio;
+        sx = (sw0 - sw) / 2;
+      } else {
+        sh = sw0 / viewRatio;
+        sy = (sh0 - sh) / 2;
+      }
+      ctx.drawImage(source, sx, sy, sw, sh, 0, 0, w, h);
+    }
+
     switchBtn.addEventListener('click', () => {
       currentFacing = currentFacing === 'environment' ? 'user' : 'environment';
       startCamera();
@@ -179,58 +180,28 @@
       const ctx = canvas.getContext('2d');
       ctx.scale(dpr, dpr);
 
-      // object-fit: cover 相当の切り抜き計算
-      const videoRatio = video.videoWidth / video.videoHeight;
-      const viewRatio = w / h;
-      let sx = 0, sy = 0, sw = video.videoWidth, sh = video.videoHeight;
-      if (videoRatio > viewRatio) {
-        sw = video.videoHeight * viewRatio;
-        sx = (video.videoWidth - sw) / 2;
-      } else {
-        sh = video.videoWidth / viewRatio;
-        sy = (video.videoHeight - sh) / 2;
-      }
-
-      // カメラ映像の描画（内カメラのみ左右反転）
+      // 1. カメラ映像の描画（内カメラのみ左右反転）
       ctx.save();
       if (currentFacing === 'user') {
         ctx.translate(w, 0);
         ctx.scale(-1, 1);
       }
-      ctx.drawImage(video, sx, sy, sw, sh, 0, 0, w, h);
+      drawCover(ctx, video, video.videoWidth, video.videoHeight, w, h);
       ctx.restore();
 
-      // サンプルフレームの描画（文字が反転しないよう別途描画）
-      ctx.strokeStyle = 'rgba(255, 255, 255, 0.85)';
-      ctx.lineWidth = 24;
-      ctx.strokeRect(0, 0, w, h);
-
-      drawBadge(ctx, w / 2, 34, 'AR PHOTO TEST');
-      drawBadge(ctx, w / 2, h - 34, '2026');
+      // 2. 透過PNGフレームの合成（文字やロゴが反転しないよう別途描画）
+      if (frameImg.complete && frameImg.naturalWidth > 0) {
+        drawCover(ctx, frameImg, frameImg.naturalWidth, frameImg.naturalHeight, w, h);
+      }
 
       canvas.toBlob((blob) => {
         if (!blob) return;
         lastBlob = blob;
+        if (resultImg.src) URL.revokeObjectURL(resultImg.src);
         resultImg.src = URL.createObjectURL(blob);
         modal.classList.add('show');
       }, 'image/png');
     });
-
-    function drawBadge(ctx, cx, cy, text) {
-      ctx.font = 'bold 14px -apple-system, sans-serif';
-      const padX = 18;
-      const tw = ctx.measureText(text).width;
-      const bw = tw + padX * 2;
-      const bh = 28;
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.9)';
-      ctx.beginPath();
-      ctx.roundRect(cx - bw / 2, cy - bh / 2, bw, bh, 14);
-      ctx.fill();
-      ctx.fillStyle = '#333';
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'middle';
-      ctx.fillText(text, cx, cy + 1);
-    }
 
     downloadBtn.addEventListener('click', async () => {
       if (!lastBlob) return;
