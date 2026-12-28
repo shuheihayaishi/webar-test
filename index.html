@@ -4,6 +4,15 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
   <title>WebAR フォトフレーム</title>
+
+  <!-- OGP（LINE・SNSリンクプレビュー設定） -->
+  <meta property="og:type" content="website">
+  <meta property="og:title" content="2027年 お正月WebARフォトフレーム">
+  <meta property="og:description" content="アプリ不要！スマホのカメラで撮れる羊・ハート・神奈川県のオリジナルフレームです。">
+  <meta property="og:url" content="https://shuheihayaishi.github.io/webar-test/">
+  <meta property="og:image" content="https://shuheihayaishi.github.io/webar-test/ogp.jpg">
+  <meta name="twitter:card" content="summary_large_image">
+
   <style>
     * { box-sizing: border-box; margin: 0; padding: 0; }
     body {
@@ -24,17 +33,16 @@
       justify-content: center;
       overflow: hidden;
       background: #000;
-      touch-action: pan-y;
+      touch-action: none; /* 上下・左右スワイプの両方をJSで判定する */
     }
-    /* フレームの縦横比にぴったりの枠を作り、外にはみ出した映像を隠す */
     #frame-box {
       position: relative;
       max-width: 100%;
       max-height: 100%;
-      height: 100%;
-      aspect-ratio: 9 / 16; /* 画像読み込み時に自動で上書きされる */
+      aspect-ratio: 9 / 16; /* 画像読み込み時に自動で上書き */
       overflow: hidden;
       background: #000;
+      transition: opacity 0.15s ease;
     }
     video {
       width: 100%;
@@ -52,7 +60,19 @@
       height: 100%;
       object-fit: contain;
       pointer-events: none;
-      transition: opacity 0.15s ease;
+    }
+    /* 現在のサイズ表示バッジ */
+    #ratio-badge {
+      position: absolute;
+      top: 12px;
+      left: 50%;
+      transform: translateX(-50%);
+      padding: 4px 12px;
+      background: rgba(0, 0, 0, 0.55);
+      border-radius: 999px;
+      font-size: 12px;
+      pointer-events: none;
+      z-index: 2;
     }
     #dots {
       position: absolute;
@@ -83,24 +103,28 @@
       display: flex;
       align-items: center;
       justify-content: space-around;
-      padding-bottom: env(safe-area-inset-bottom);
+      padding: 0 8px env(safe-area-inset-bottom);
     }
     #shutter {
-      width: 68px;
-      height: 68px;
+      width: 66px;
+      height: 66px;
       border-radius: 50%;
       border: 4px solid #fff;
       background: #e6e6e6;
       cursor: pointer;
+      flex-shrink: 0;
     }
     .side-btn {
       background: #333;
       color: #fff;
       border: none;
-      padding: 10px 16px;
+      padding: 10px 12px;
       border-radius: 8px;
-      font-size: 14px;
+      font-size: 13px;
       cursor: pointer;
+    }
+    .side-btn.active {
+      background: #d62976;
     }
     #modal {
       display: none;
@@ -136,11 +160,13 @@
       <video id="video" autoplay playsinline muted></video>
       <img id="frame-img" alt="フレーム画像">
     </div>
+    <div id="ratio-badge">通常サイズ</div>
     <div id="dots"></div>
   </div>
 
   <div id="controls">
-    <button class="side-btn" id="switch-btn">カメラ切替</button>
+    <button class="side-btn" id="switch-btn">カメラ</button>
+    <button class="side-btn" id="ratio-btn">インスタ</button>
     <button id="shutter" aria-label="撮影"></button>
     <button class="side-btn" id="next-btn">次へ</button>
   </div>
@@ -157,21 +183,28 @@
   <canvas id="canvas" style="display:none;"></canvas>
 
   <script>
-    // ★ここに切り替えたいフレーム画像のファイル名を追加・編集する
+    // ★計6枚のファイル名を設定（ストーリー用 / インスタフィード用）
     const FRAMES = [
-      './frame.png',
-      './frame2.png',
-      './frame3.png'
+      { story: './frame.png',  feed: './frame_insta.png' },
+      { story: './frame2.png', feed: './frame2_insta.png' },
+      { story: './frame3.png', feed: './frame3_insta.png' }
+    ];
+
+    const MODES = [
+      { key: 'story', label: '通常サイズ' },
+      { key: 'feed',  label: 'インスタ用' }
     ];
 
     const stage = document.getElementById('stage');
     const frameBox = document.getElementById('frame-box');
     const video = document.getElementById('video');
     const frameImg = document.getElementById('frame-img');
+    const ratioBadge = document.getElementById('ratio-badge');
     const dotsEl = document.getElementById('dots');
     const canvas = document.getElementById('canvas');
     const shutter = document.getElementById('shutter');
     const switchBtn = document.getElementById('switch-btn');
+    const ratioBtn = document.getElementById('ratio-btn');
     const nextBtn = document.getElementById('next-btn');
     const modal = document.getElementById('modal');
     const resultImg = document.getElementById('result-img');
@@ -180,30 +213,64 @@
 
     let currentFacing = 'environment';
     let currentFrame = 0;
+    let currentMode = 0; // 0 = story, 1 = feed
     let stream = null;
     let lastBlob = null;
 
     FRAMES.forEach((_, idx) => {
       const dot = document.createElement('div');
       dot.className = 'dot';
-      dot.addEventListener('click', () => setFrame(idx));
+      dot.addEventListener('click', () => {
+        currentFrame = idx;
+        updateView();
+      });
       dotsEl.appendChild(dot);
     });
 
-    function setFrame(index) {
-      currentFrame = (index + FRAMES.length) % FRAMES.length;
-      frameImg.style.opacity = '0';
-      frameImg.src = FRAMES[currentFrame];
+    function fitBoxToFrame() {
+      if (!frameImg.naturalWidth || !frameImg.naturalHeight) return;
+      const stageW = stage.clientWidth;
+      const stageH = stage.clientHeight;
+      const ratio = frameImg.naturalWidth / frameImg.naturalHeight;
+
+      let w = stageW;
+      let h = w / ratio;
+      if (h > stageH) {
+        h = stageH;
+        w = h * ratio;
+      }
+      frameBox.style.width = `${Math.floor(w)}px`;
+      frameBox.style.height = `${Math.floor(h)}px`;
+      frameBox.style.aspectRatio = `${frameImg.naturalWidth} / ${frameImg.naturalHeight}`;
+    }
+
+    function updateView() {
+      const mode = MODES[currentMode];
+      const src = FRAMES[currentFrame][mode.key];
+      frameBox.style.opacity = '0';
+      frameImg.src = src;
       frameImg.onload = () => {
-        // 読み込んだフレーム画像の縦横比に枠サイズを合わせる
-        frameBox.style.aspectRatio = `${frameImg.naturalWidth} / ${frameImg.naturalHeight}`;
-        frameImg.style.opacity = '1';
+        fitBoxToFrame();
+        frameBox.style.opacity = '1';
       };
+      ratioBadge.textContent = mode.label;
+      ratioBtn.classList.toggle('active', currentMode === 1);
       [...dotsEl.children].forEach((d, i) => {
         d.classList.toggle('active', i === currentFrame);
       });
     }
 
+    function nextFrame(step = 1) {
+      currentFrame = (currentFrame + step + FRAMES.length) % FRAMES.length;
+      updateView();
+    }
+
+    function toggleMode() {
+      currentMode = (currentMode + 1) % MODES.length;
+      updateView();
+    }
+
+    // 上下・左右フリックの判定
     let touchStartX = 0;
     let touchStartY = 0;
     stage.addEventListener('touchstart', (e) => {
@@ -214,12 +281,23 @@
     stage.addEventListener('touchend', (e) => {
       const dx = e.changedTouches[0].clientX - touchStartX;
       const dy = e.changedTouches[0].clientY - touchStartY;
-      if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy)) {
-        setFrame(dx < 0 ? currentFrame + 1 : currentFrame - 1);
+      const absX = Math.abs(dx);
+      const absY = Math.abs(dy);
+
+      if (Math.max(absX, absY) < 40) return;
+
+      if (absX > absY) {
+        // 左右フリック → フレーム種類を切替
+        nextFrame(dx < 0 ? 1 : -1);
+      } else {
+        // 上下フリック → サイズ（通常 / インスタ）を切替
+        toggleMode();
       }
     }, { passive: true });
 
-    nextBtn.addEventListener('click', () => setFrame(currentFrame + 1));
+    nextBtn.addEventListener('click', () => nextFrame(1));
+    ratioBtn.addEventListener('click', toggleMode);
+    window.addEventListener('resize', fitBoxToFrame);
 
     async function startCamera() {
       if (stream) {
@@ -259,7 +337,6 @@
     shutter.addEventListener('click', () => {
       if (!video.videoWidth || !video.videoHeight) return;
 
-      // #frame-box のサイズを基準にすることで、保存画像も左右のはみ出しゼロにする
       const w = frameBox.clientWidth;
       const h = frameBox.clientHeight;
       const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -309,7 +386,7 @@
       modal.classList.remove('show');
     });
 
-    setFrame(0);
+    updateView();
     startCamera();
   </script>
 </body>
